@@ -1,0 +1,227 @@
+name: DurakCounter
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - name: Build dylib
+        run: |
+          cat > page.html <<'EOF_HTML'
+          <!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><style>body{margin:0}</style>
+          <title>Счётчик дурака</title>
+          <meta name="claude:search" content="Счётчик карт для игры в дурака. Отмечаешь свои карты, стол и биту, страница показывает, что у соперника, и подсказывает ход. Card tracker for Durak.">
+          <meta name="claude:viewport-fit-sides" content="cover">
+          <style>
+          /* layout: status line, advice, card grid, sticky mode bar */
+          :root{--bg:#eef2ef;--fg:#14201a;--card:#fff;--mute:#5f6f66;--line:#c9d4cd;--accent:#146c4e;--red:#b8243c;--warn:#8a5a00}
+          @media (prefers-color-scheme:dark){:root:not([data-theme="light"]){--bg:#101814;--fg:#e6eee9;--card:#1a251f;--mute:#93a59b;--line:#314139;--accent:#4cc79a;--red:#ff6b7d;--warn:#e8b04a;color-scheme:dark}}
+          :root[data-theme="dark"]{--bg:#101814;--fg:#e6eee9;--card:#1a251f;--mute:#93a59b;--line:#314139;--accent:#4cc79a;--red:#ff6b7d;--warn:#e8b04a;color-scheme:dark}
+          body{background:var(--bg);color:var(--fg);font:14px/1.45 system-ui,sans-serif}
+          main{max-width:560px;margin:auto;padding-block:12px 150px;padding-left:max(16px,env(safe-area-inset-left,0px));padding-right:max(16px,env(safe-area-inset-right,0px));display:flex;flex-direction:column;gap:12px}
+          button{font:inherit;color:inherit;background:var(--card);border:1px solid var(--line);border-radius:8px;padding:8px 10px;min-height:38px}
+          button:focus-visible{outline:2px solid var(--accent)}
+          button[aria-pressed="true"]{background:var(--accent);border-color:var(--accent);color:var(--bg);font-weight:700}
+          .row{display:flex;gap:6px;flex-wrap:wrap;align-items:center}
+          .row b{min-width:24px;text-align:center;font-size:18px}
+          .mute{color:var(--mute)}
+          #advice{border:2px solid var(--accent);border-radius:12px;padding:10px 12px;background:var(--card)}
+          #advice p{margin:4px 0}
+          #grid{display:grid;grid-template-columns:repeat(var(--cols),minmax(0,1fr));gap:4px}
+          .c{padding:6px 0;min-height:48px;display:flex;flex-direction:column;align-items:center;line-height:1.15;font-weight:700;font-size:15px}
+          .c small{font-size:9px;font-weight:600;color:var(--mute);min-height:11px}
+          .red{color:var(--red)}
+          .c.mine{border:2px solid var(--accent);background:color-mix(in srgb,var(--accent) 22%,var(--card))}
+          .c.opp{border:2px solid var(--warn);background:color-mix(in srgb,var(--warn) 25%,var(--card))}
+          .c.table{border:2px dashed var(--fg)}
+          .c.out{opacity:.3}
+          .c.bottom{border:2px dotted var(--accent)}
+          .c.tr{box-shadow:inset 0 -3px var(--accent)}
+          nav{position:fixed;left:0;right:0;bottom:0;background:var(--bg);border-top:1px solid var(--line);padding:8px max(16px,env(safe-area-inset-right,0px)) calc(8px + env(safe-area-inset-bottom,0px)) max(16px,env(safe-area-inset-left,0px));display:flex;flex-direction:column;gap:6px}
+          nav .row{justify-content:center}
+          </style>
+          <main>
+            <div class="row" id="setup"></div>
+            <div class="row"><span>Козырь:</span><span class="row" id="trumps"></span></div>
+            <div class="row"><span>Карт у соперника:</span><button id="minus" aria-label="Меньше">−</button><b id="cnt"></b><button id="plus" aria-label="Больше">+</button><span class="mute" id="deck"></span></div>
+            <div id="advice" aria-live="polite"></div>
+            <div id="grid"></div>
+            <p class="mute">1. Выбери козырь и отметь свои карты режимом «Моя». Открытую карту под колодой отметь «Под колодой».<br>2. Все карты, что ложатся на стол (твои и его), отмечай «Стол».<br>3. Раунд кончился: «Бито», «Я взял» или «Он взял». Добранные карты отметь «Моя».<br>Сверяй число карт соперника с игрой и поправляй кнопками − +.</p>
+          </main>
+          <nav>
+            <div class="row" id="modes"></div>
+            <div class="row"><button id="bito">Бито</button><button id="itake">Я взял</button><button id="otake">Он взял</button><button id="undo">↶ Отмена</button></div>
+          </nav>
+          <script>
+          const SUITS=['♠','♣','♦','♥'],NAMES={11:'В',12:'Д',13:'К',14:'Т'};
+          const MODES=[['mine','Моя'],['table','Стол'],['opp','У него'],['out','В бите'],['bottom','Под колодой']];
+          const $=id=>document.getElementById(id);
+          const fresh=(size,trump)=>({size,trump,st:{},table:[],opp:6});
+          let S=fresh(36,3),mode='mine',hist=[],armed=false;
+          try{const x=JSON.parse(localStorage.getItem('durak'));if(x&&x.st)S=x}catch(e){}
+          const low=()=>S.size===36?6:2;
+          const cards=()=>{const a=[];for(let s=0;s<4;s++)for(let r=low();r<=14;r++)a.push({s,r,k:s+'-'+r});return a};
+          const card=k=>{const[s,r]=k.split('-').map(Number);return{s,r,k}};
+          const st=k=>S.st[k]||'unk';
+          const label=c=>(NAMES[c.r]||c.r)+SUITS[c.s];
+          const html=c=>`<span class="${c.s>1?'red':''}">${label(c)}</span>`;
+          const beats=(d,a)=>d.s===a.s?d.r>a.r:d.s===S.trump;
+          const where=w=>cards().filter(c=>st(c.k)===w);
+          function info(){
+            const unk=where('unk'),known=where('opp'),bottom=where('bottom').length;
+            const hidden=Math.max(0,Math.min(unk.length,S.opp-known.length));
+            return{unk,known,hidden,deck:unk.length-hidden+bottom};
+          }
+          function chance(a,I){ /* вероятность, что соперник может побить карту a */
+            if(I.known.some(d=>beats(d,a)))return 1;
+            const U=I.unk.length,B=I.unk.filter(d=>beats(d,a)).length;
+            let none=1;for(let i=0;i<I.hidden;i++)none*=Math.max(0,U-B-i)/(U-i);
+            return 1-none;
+          }
+          const save=()=>{hist.push(JSON.stringify(S));if(hist.length>80)hist.shift()};
+          function tap(k){
+            save();const was=st(k);
+            if(was==='table'){const e=S.table.find(t=>t.k===k);S.table=S.table.filter(t=>t.k!==k);if(e&&e.who==='opp')S.opp++}
+            if(mode==='table'){
+              if(was==='table')delete S.st[k];
+              else{const who=was==='mine'?'me':'opp';if(who==='opp')S.opp=Math.max(0,S.opp-1);S.table.push({k,who});S.st[k]='table'}
+            }else if(was===mode)delete S.st[k];
+            else{if(mode==='bottom'){where('bottom').forEach(c=>delete S.st[c.k]);S.trump=card(k).s}S.st[k]=mode}
+            render();
+          }
+          function end(kind){
+            if(!S.table.length)return;save();
+            const n=S.table.length;
+            S.table.forEach(t=>S.st[t.k]=kind);S.table=[];
+            if(kind==='opp')S.opp+=n;
+            if(S.opp<6)S.opp+=Math.min(6-S.opp,info().deck);
+            render();
+          }
+          function advice(){
+            const I=info(),mine=where('mine'),T=S.table.map(t=>({...card(t.k),who:t.who}));
+            const val=c=>c.r+(c.s===S.trump?20:0);
+            const pct=c=>Math.round(chance(c,I)*100);
+            const out=[];
+            if(!mine.length&&!T.length)return'<p>Отметь свои карты, и появятся подсказки.</p>';
+            const atk=T.length?T[0].who:null;
+            if(atk==='opp'){
+              const defs=T.filter(c=>c.who==='me');
+              const open=T.filter(c=>c.who==='opp').sort((a,b)=>val(b)-val(a)).filter(a=>{
+                const i=defs.findIndex(d=>beats(d,a));if(i<0)return true;defs.splice(i,1);return false});
+              if(!open.length)return'<p><b>Всё отбито.</b> Жди подкидывания или жми «Бито».</p>';
+              const free=[...mine].sort((a,b)=>val(a)-val(b));let fail=false;
+              open.forEach(a=>{const i=free.findIndex(d=>beats(d,a));
+                if(i<0){fail=true;out.push(`<p>${html(a)}: бить нечем</p>`)}
+                else{const d=free.splice(i,1)[0];out.push(`<p>${html(a)} побей <b>${html(d)}</b>${d.s===S.trump&&I.deck>8?' <span class="mute">(козырь, в колоде ещё много: можно и взять)</span>':''}</p>`)}});
+              if(fail)out.unshift('<p><b>Лучше взять.</b></p>');
+              return out.join('');
+            }
+            let pool=mine;
+            if(T.length){
+              const ranks=new Set(T.map(c=>c.r));pool=mine.filter(c=>ranks.has(c.r));
+              if(!pool.length)return'<p><b>Подкинуть нечего.</b> Если он отбился, жми «Бито».</p>';
+              out.push('<p><b>Можно подкинуть:</b></p>');
+            }else out.push('<p><b>Чем ходить:</b></p>');
+            const score=c=>(c.r-low())/(14-low())*.5+chance(c,I)*(I.deck?.5:1)+(c.s===S.trump?1:0)-(mine.filter(x=>x.r===c.r).length>1?.15:0);
+            [...pool].sort((a,b)=>score(a)-score(b)).slice(0,3).forEach((c,i)=>{
+              const pair=mine.filter(x=>x.r===c.r).length>1;
+              out.push(`<p>${i+1}. <b>${html(c)}</b> <span class="mute">побьёт с шансом ${pct(c)}%${pair?', есть пара':''}</span></p>`)});
+            return out.join('');
+          }
+          function btn(box,text,on,fn){const b=document.createElement('button');b.innerHTML=text;if(on!==null)b.setAttribute('aria-pressed',on);b.onclick=fn;box.appendChild(b)}
+          function render(){
+            const I=info();
+            ['setup','trumps','modes','grid'].forEach(i=>$(i).innerHTML='');
+            [36,52].forEach(n=>btn($('setup'),n+' карт',S.size===n,()=>{if(S.size!==n){save();S=fresh(n,S.trump);render()}}));
+            btn($('setup'),armed?'Точно сбросить?':'Новая игра',null,()=>{if(armed){save();S=fresh(S.size,S.trump);mode='mine'}armed=!armed;render()});
+            SUITS.forEach((x,s)=>btn($('trumps'),`<span class="${s>1&&S.trump!==s?'red':''}">${x}</span>`,S.trump===s,()=>{save();S.trump=s;render()}));
+            MODES.forEach(([m,t])=>btn($('modes'),t,mode===m,()=>{mode=m;render()}));
+            $('cnt').textContent=S.opp;$('deck').textContent='в колоде ≈ '+I.deck;
+            const g=$('grid');g.style.setProperty('--cols',S.size===36?9:7);
+            const p=I.unk.length?Math.round(I.hidden/I.unk.length*100):0;
+            const tags={mine:'моя',opp:'у него',table:'стол',out:'бито',bottom:'низ'};
+            for(let s=0;s<4;s++)for(let r=low();r<=14;r++){
+              const c=card(s+'-'+r),w=st(c.k),b=document.createElement('button');
+              const sure=w==='unk'&&p===100;
+              b.className=`c ${sure?'opp':w}${s===S.trump?' tr':''}`;
+              b.innerHTML=`${html(c)}<small>${w==='unk'?(sure?'у него':p+'%'):tags[w]}</small>`;
+              b.onclick=()=>tap(c.k);g.appendChild(b);
+            }
+            $('advice').innerHTML=advice();
+            try{localStorage.setItem('durak',JSON.stringify(S))}catch(e){}
+          }
+          $('minus').onclick=()=>{save();S.opp=Math.max(0,S.opp-1);render()};
+          $('plus').onclick=()=>{save();S.opp++;render()};
+          $('bito').onclick=()=>end('out');
+          $('itake').onclick=()=>end('mine');
+          $('otake').onclick=()=>end('opp');
+          $('undo').onclick=()=>{if(hist.length){S=JSON.parse(hist.pop());render()}};
+          render();
+          </script>
+          EOF_HTML
+          cat > Tweak.m <<'EOF_M'
+          #import <UIKit/UIKit.h>
+          #import <WebKit/WebKit.h>
+          #include "page.h"
+          
+          @interface DKOverlay : NSObject
+          @property(nonatomic,strong) UIButton *button;
+          @property(nonatomic,strong) WKWebView *web;
+          @end
+          
+          @implementation DKOverlay
+          - (UIWindow *)window {
+              for (UIScene *s in UIApplication.sharedApplication.connectedScenes) {
+                  if (![s isKindOfClass:UIWindowScene.class]) continue;
+                  for (UIWindow *w in ((UIWindowScene *)s).windows) if (w.isKeyWindow) return w;
+              }
+              return UIApplication.sharedApplication.delegate.window;
+          }
+          - (void)install {
+              UIWindow *w = [self window];
+              if (!w || self.button.superview) return;
+              CGRect b = w.bounds;
+              CGFloat h = b.size.height * 0.72;
+              if (!self.web) {
+                  self.web = [[WKWebView alloc] initWithFrame:CGRectMake(0, b.size.height - h, b.size.width, h)];
+                  self.web.layer.zPosition = 9998;
+                  self.web.hidden = YES;
+                  NSString *page = [[NSString alloc] initWithBytes:page_html length:page_html_len encoding:NSUTF8StringEncoding];
+                  [self.web loadHTMLString:page baseURL:[NSURL URLWithString:@"https://durak.local/"]];
+                  self.button = [UIButton buttonWithType:UIButtonTypeCustom];
+                  self.button.frame = CGRectMake(b.size.width - 52, 90, 44, 44);
+                  self.button.backgroundColor = [UIColor colorWithWhite:0 alpha:0.55];
+                  self.button.layer.cornerRadius = 22;
+                  self.button.layer.zPosition = 9999;
+                  [self.button setTitle:@"♠" forState:UIControlStateNormal];
+                  [self.button addTarget:self action:@selector(toggle) forControlEvents:UIControlEventTouchUpInside];
+                  [self.button addGestureRecognizer:[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(drag:)]];
+              }
+              [w addSubview:self.web];
+              [w addSubview:self.button];
+          }
+          - (void)toggle { self.web.hidden = !self.web.hidden; }
+          - (void)drag:(UIPanGestureRecognizer *)g { self.button.center = [g locationInView:self.button.superview]; }
+          @end
+          
+          static DKOverlay *overlay;
+          
+          __attribute__((constructor)) static void dk_init(void) {
+              [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationDidBecomeActiveNotification
+                  object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) {
+                  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+                      if (!overlay) overlay = [DKOverlay new];
+                      [overlay install];
+                  });
+              }];
+          }
+          EOF_M
+          xxd -i page.html > page.h
+          xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=14.0 -dynamiclib -fobjc-arc \
+            -framework Foundation -framework UIKit -framework WebKit \
+            -install_name @executable_path/DurakCounter.dylib Tweak.m -o DurakCounter.dylib
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DurakCounter
+          path: DurakCounter.dylib
